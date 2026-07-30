@@ -67,6 +67,54 @@ export type InferStatesProps<T extends ComponentConfig> = {
   [K in keyof T["states"]as string extends K ? never : number extends K ? never : K]?: boolean
 }
 
+/**
+ * Extract variable names from dynamic props template literals.
+ * Matches patterns like `bg-[${bgColor}]`, `text-[${titleColor}]`, etc.
+ * 
+ * @example
+ * // "bg-[${bgColor}] text-[${titleColor}]" → "bgColor" | "titleColor"
+ */
+type ExtractDynamicPropNames<T extends string> =
+  T extends `${string}\$\{${infer PropName}\}${infer Rest}`
+  ? PropName | ExtractDynamicPropNames<Rest>
+  : never
+
+/**
+ * Extract dynamic prop names from sub-component configurations.
+ */
+type ExtractDynamicPropsFromSub<S extends Record<string, SubValue>> = {
+  [K in keyof S]: S[K] extends string
+  ? ExtractDynamicPropNames<S[K]>
+  : S[K] extends { base?: infer Base }
+  ? Base extends string
+  ? ExtractDynamicPropNames<Base>
+  : never
+  : S[K] extends Record<string, string>
+  ? { [NK in keyof S[K]]: ExtractDynamicPropNames<S[K][NK] & string> }[keyof S[K]]
+  : never
+}[keyof S]
+
+/**
+ * Infer dynamic props from component config base and sub strings.
+ * Extracts variable names from ${...} patterns in template literals.
+ * 
+ * @example
+ * // { base: "bg-[${bgColor}]", sub: { title: "text-[${titleColor}]" } }
+ * // → { bgColor?: string, titleColor?: string }
+ */
+export type InferDynamicProps<T extends ComponentConfig> = {
+  [K in (
+    (T extends { base?: infer Base }
+      ? Base extends string
+      ? ExtractDynamicPropNames<Base>
+      : never
+      : never) |
+    (T extends { sub?: infer S extends Record<string, SubValue> }
+      ? ExtractDynamicPropsFromSub<S>
+      : never)
+  )]?: string
+}
+
 // ── Sub-component Config ──────────────────────────────────────────────────────
 /**
  * Sub-component config bisa berupa:
@@ -425,7 +473,7 @@ export type TwStyledComponent<
   Tag extends HtmlTagName = HtmlTagName,
   SubVariantsMap extends Record<string, Record<string, unknown>> = Record<string, never>
 > = {
-  (props: Omit<React.ComponentPropsWithoutRef<Tag>, keyof InferVariantProps<Config> | keyof InferSizeProps<Config> | keyof InferStatesProps<Config>> & StyledComponentProps & InferVariantProps<Config> & InferSizeProps<Config> & InferStatesProps<Config>): React.ReactElement | null
+  (props: Omit<React.ComponentPropsWithoutRef<Tag>, keyof InferVariantProps<Config> | keyof InferSizeProps<Config> | keyof InferStatesProps<Config> | keyof InferDynamicProps<Config>> & StyledComponentProps & InferVariantProps<Config> & InferSizeProps<Config> & InferStatesProps<Config> & InferDynamicProps<Config>): React.ReactElement | null
   displayName?: string
   extend: {
     (strings: TemplateStringsArray, ...exprs: unknown[]): TwStyledComponent<Config, S, TagMap, Tag, SubVariantsMap>
