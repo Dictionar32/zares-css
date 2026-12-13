@@ -51,7 +51,7 @@
   "types": "dist/index.d.ts",
   "files": [
     "dist",
-    "native/tailwind-styled-native*.node",
+    "native/tailwind-styled-native.*.node",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -198,6 +198,8 @@
     "build": "npm run build:publish",
     "build:publish": "npm run build:rust && npm run build:packages && rm -rf dist && tsup --config tsup.config.ts && tsup --config tsup.dts.config.ts",
     "build:packages": "turbo run build --continue",
+    "verify:native": "node scripts/verify-native.mjs",
+    "prepublishOnly": "npm run verify:native",
     "build:rust": "cd native && napi build --release --platform && cp tailwind-styled-native.$(node -e \"const p=process.platform+'-'+process.arch; console.log(p==='linux-x64'?'linux-x64-gnu':p==='linux-arm64'?'linux-arm64-gnu':p)\").node tailwind-styled-native.node",
     "build:dev": "npm run build:packages && rm -rf dist && tsup --config tsup.config.ts --sourcemap --watch",
     "build:release": "npm run build:rust && npm run build:packages && rm -rf dist && tsup --config tsup.config.ts --no-sourcemap && tsup --config tsup.dts.config.ts",

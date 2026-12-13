@@ -28,10 +28,12 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: native-linux-x64-gnu
+            napi_cross: true
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             artifact: native-linux-arm64-gnu
             cross: true
+            napi_cross: true
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact: native-darwin-x64
@@ -62,12 +64,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Linux gnu dibangun dengan toolchain napi-cross (glibc lama) supaya binary
+      # jalan di distro non-rolling. Tanpa ini, binary meminta glibc runner.
       - name: Build native (cross)
-        if: matrix.cross
+        if: matrix.napi_cross
         run: cd native && napi build --release --target ${{ matrix.target }} --use-napi-cross
 
       - name: Build native (native)
-        if: '!matrix.cross'
+        if: '!matrix.napi_cross'
         run: cd native && napi build --release --target ${{ matrix.target }}
 
       - name: Upload binary

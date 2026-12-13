@@ -56,3 +56,42 @@ describe("createComponent() subcomponent isolation", () => {
     assert.ok(!icon.props.className.includes("w-full"), icon.props.className)
   })
 })
+
+describe("createComponent() sub-component object config with variants", () => {
+  const variants = {
+    status: {
+      menunggu: "bg-amber-100 text-amber-700",
+      selesai: "bg-emerald-100 text-emerald-700",
+    },
+  }
+
+  it('registers "tag:name" key as Card.name (not the raw key) with the right tag and variants', () => {
+    if (!createComponent) return
+
+    const Card = createComponent("article", {
+      base: "p-5",
+      sub: { "span:status": { base: "mt-4 rounded-full", variants } },
+    })
+
+    assert.equal("span:status" in Card, false, "raw key must not be registered")
+    const el = renderComponent(Card.status, { status: "menunggu" })
+    assert.equal(el.type, "span")
+    assert.ok(el.props.className.includes("mt-4"), el.props.className)
+    assert.ok(el.props.className.includes("bg-amber-100"), el.props.className)
+
+    const done = renderComponent(Card.status, { status: "selesai" })
+    assert.ok(done.props.className.includes("bg-emerald-100"), done.props.className)
+  })
+
+  it("keeps defaulting to <div> for an unprefixed key with base/variants", () => {
+    if (!createComponent) return
+
+    const Card = createComponent("article", {
+      base: "p-5",
+      sub: { canvas: { base: "p-6", variants: { layout: { wrap: "gap-4" } } } },
+    })
+    const el = renderComponent(Card.canvas, { layout: "wrap" })
+    assert.equal(el.type, "div")
+    assert.ok(el.props.className.includes("gap-4"), el.props.className)
+  })
+})

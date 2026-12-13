@@ -185,8 +185,14 @@ function registerSubComponents<P extends object>(
         )
       } else if ("base" in value || "variants" in value) {
         // SubComponentConfig dengan potentially variants — direct nested component
-        // value sendiri yang adalah ComponentConfig, bukan map lagi
-        map[key] = createComponent("div", value as ComponentConfig)
+        // value sendiri yang adalah ComponentConfig, bukan map lagi.
+        // Key "tag:name" (mis. "span:status") harus di-parse seperti cabang string:
+        // tag → elemen DOM, name → akses via Card.name. Key tanpa prefix tetap
+        // default ke <div> (sesuai doc SubComponentConfig di types.ts).
+        const { tag, componentName } = key.includes(":")
+          ? parseSubKey(key)
+          : { tag: "div", componentName: key }
+        map[componentName] = createComponent(tag as React.ElementType, value as ComponentConfig)
       } else {
         // Plain nested object — key adalah HTML tag, nested keys adalah component names
         // contoh: h2: { title: "text-xl", subtitle: "text-lg" }
@@ -583,6 +589,9 @@ const SKIP_PROXY_KEYS = new Set([
   "extend", "withVariants", "animate", "withSub",
   "displayName", "$$typeof", "render", "prototype",
   "__esModule", "then",
+  // React membaca properti legacy ini dari `type`. Tanpa skip, Proxy mengembalikan
+  // Fallback component → React menyalin displayName-nya ke props DOM (warning).
+  "defaultProps", "propTypes", "contextType", "contextTypes", "childContextTypes",
 ])
 
 function wrapWithSubProxy<P extends object>(
