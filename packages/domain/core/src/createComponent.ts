@@ -7,7 +7,7 @@ import { twMerge } from "./merge"
 import { getNativeBinding } from "./native"
 import { parseTemplateJs } from "./parseTemplateFallback"
 import { processState } from "./stateEngine"
-import type { ComponentConfig, InferSubFromConfig, SubValue, TwStyledComponent } from "./types"
+import type { ComponentConfig, InferSubFromConfig, SubComponentConfig, SubValue, TwStyledComponent } from "./types"
 
 const ALWAYS_BLOCKED = new Set(["base", "_ref", "state", "container", "containerName"])
 
@@ -120,6 +120,32 @@ function parseSubKey(key: string): { tag: string; componentName: string } {
 }
 
 /**
+ * Satu-satunya tempat yang menentukan tag + nama untuk entri `sub` yang berupa
+ * string ATAU SubComponentConfig langsung (`{ base, variants, ... }`).
+ *
+ * Urutan penentuan tag — tidak bergantung pada apakah value-nya string atau object,
+ * sehingga menambah `variants` ke sub tidak mengganti elemen yang dirender:
+ *   1. field `tag` eksplisit di config   → { tag: "div", base: "..." }
+ *   2. prefix "tag:name"                 → "span:status"
+ *   3. key polos berupa tag semantik     → header, h2, button, ...
+ *   4. selain itu                        → span
+ *
+ * HARUS selaras dengan `ResolveSubTag` (types.ts) dan `parse_sub_map`
+ * (native/src/domain/transform.rs). Jangan menduplikasi logika ini di tempat lain.
+ */
+function resolveSubEntry(
+  key: string,
+  value: string | SubComponentConfig
+): { tag: string; componentName: string } {
+  const { tag, componentName } = parseSubKey(key)
+  const explicit =
+    typeof value === "object" && value !== null && typeof value.tag === "string" && value.tag.trim()
+      ? value.tag.trim()
+      : undefined
+  return { tag: explicit ?? tag, componentName }
+}
+
+/**
  * Buat sub-component React FC dengan classes-nya sendiri.
  * Support tag override dan asChild pattern.
  *
@@ -178,21 +204,21 @@ function registerSubComponents<P extends object>(
   if (configSub) {
     for (const [key, value] of Object.entries(configSub)) {
       if (typeof value === "string") {
-        // String value — pakai parseSubKey untuk detect semantic tag dari key
-        const { tag, componentName } = parseSubKey(key)
+        const { tag, componentName } = resolveSubEntry(key, value)
         map[componentName] = createSubComponentAccessor(
           displayName, componentName, value.trim().replace(/\s+/g, " "), tag
         )
       } else if ("base" in value || "variants" in value) {
-        // SubComponentConfig dengan potentially variants — direct nested component
-        // value sendiri yang adalah ComponentConfig, bukan map lagi.
-        // Key "tag:name" (mis. "span:status") harus di-parse seperti cabang string:
-        // tag → elemen DOM, name → akses via Card.name. Key tanpa prefix tetap
-        // default ke <div> (sesuai doc SubComponentConfig di types.ts).
-        const { tag, componentName } = key.includes(":")
-          ? parseSubKey(key)
-          : { tag: "div", componentName: key }
-        map[componentName] = createComponent(tag as React.ElementType, value as ComponentConfig)
+        // SubComponentConfig langsung ({ base, variants, ... }) — value sendiri adalah
+        // config satu sub-component, bukan map lagi. Tag/nama ditentukan oleh
+        // resolveSubEntry, sama persis dengan cabang string di atas.
+        const config = value as SubComponentConfig
+        const { tag, componentName } = resolveSubEntry(key, config)
+        const { tag: _tag, ...componentConfig } = config
+        map[componentName] = createComponent(
+          tag as React.ElementType,
+          componentConfig as ComponentConfig
+        )
       } else {
         // Plain nested object — key adalah HTML tag, nested keys adalah component names
         // contoh: h2: { title: "text-xl", subtitle: "text-lg" }
@@ -204,8 +230,12 @@ function registerSubComponents<P extends object>(
               displayName, componentName, classesOrConfig.trim().replace(/\s+/g, " "), tag
             )
           } else {
-            // SubComponentConfig nested di dalam nested object
-            map[componentName] = createComponent(tag as React.ElementType, classesOrConfig as ComponentConfig)
+            // SubComponentConfig nested di dalam nested object; `tag` eksplisit menang.
+            const { tag: ownTag, ...componentConfig } = classesOrConfig as SubComponentConfig
+            map[componentName] = createComponent(
+              (typeof ownTag === "string" && ownTag.trim() ? ownTag.trim() : tag) as React.ElementType,
+              componentConfig as ComponentConfig
+            )
           }
         }
       }
@@ -594,10 +624,40 @@ const SKIP_PROXY_KEYS = new Set([
   "defaultProps", "propTypes", "contextType", "contextTypes", "childContextTypes",
 ])
 
+/** Properti yang dibaca tooling (React DevTools, jest, JSON) — bukan nama sub-component. */
+const PROXY_PROBE_KEYS = new Set([
+  "toJSON", "compare", "type", "nodeType", "tagName", "asymmetricMatch",
+  "getDerivedStateFromProps", "getSnapshotBeforeUpdate", "inspect",
+])
+
+/** Peringatan dev (sekali per nama) saat sub-component yang tidak terdefinisi diakses. */
+function warnUndefinedSub(
+  target: object,
+  tagLabel: string,
+  prop: string,
+  warned: Set<string>
+): void {
+  if (warned.has(prop) || PROXY_PROBE_KEYS.has(prop) || !/^[a-z][A-Za-z0-9]*$/.test(prop)) return
+  warned.add(prop)
+  const record = target as unknown as Record<string, unknown>
+  const defined = Object.keys(record).filter((k) => {
+    if (SKIP_PROXY_KEYS.has(k)) return false
+    const v = record[k]
+    return typeof v === "function" || (typeof v === "object" && v !== null && "$$typeof" in v)
+  })
+  console.warn(
+    `[zares-css] tw.${tagLabel}.${prop} tidak terdefinisi: tidak ada sub-component "${prop}" ` +
+      `di config.sub. Dirender sebagai <span> kosong tanpa style. ` +
+      `Terdaftar: ${defined.length ? defined.join(", ") : "(tidak ada)"}. ` +
+      `Catatan: key "tag:name" diakses lewat namanya saja (mis. "span:status" → .status).`
+  )
+}
+
 function wrapWithSubProxy<P extends object>(
   component: TwStyledComponent<P>,
   tagLabel: string
 ): TwStyledComponent<P> {
+  const warned = new Set<string>()
   return new Proxy(component, {
     // Forward function calls to target component
     apply(target, thisArg, args) {
@@ -610,6 +670,10 @@ function wrapWithSubProxy<P extends object>(
       // Skip known internal / React symbols
       if (typeof prop === "symbol") return value
       if (SKIP_PROXY_KEYS.has(prop as string)) return value
+      // Sub-component yang tidak terdefinisi: tetap fallback (supaya tidak crash),
+      // tapi di dev beri tahu — dulu ini diam-diam merender <span> tanpa style dan
+      // terlihat seperti "variant tidak kepasang", bukan sebagai kesalahan key.
+      if (process.env.NODE_ENV !== "production") warnUndefinedSub(target, tagLabel, prop, warned)
       // Fallback: buat passthrough <span> untuk sub-component yang tidak terdefinisi
       const Fallback: React.FC<{ children?: React.ReactNode; className?: string;[key: string]: unknown }> = ({
         children,

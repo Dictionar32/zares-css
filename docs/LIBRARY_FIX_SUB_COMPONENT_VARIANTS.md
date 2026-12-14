@@ -3,7 +3,16 @@
 **Date**: July 3, 2026  
 **Fixed In**: tailwind-styled-v4 v5.0.12+  
 **Status**: ✅ Deployed & Tested  
-**Breaking Changes**: None (additive feature)
+**Breaking Changes**: None (additive feature) — *lihat pembaruan di bawah*
+
+> **Pembaruan (Unreleased).** Dokumen ini menggambarkan desain awal dan potongan kodenya tidak lagi sama dengan implementasi. Hal yang berubah:
+>
+> - Tag sub ditentukan dari **key** untuk string maupun config: `tag` eksplisit > prefix `"tag:name"` > key polos berupa tag semantik > `span`. Sub config dengan key polos **tidak lagi `<div>`** (breaking); gunakan `"div:canvas"` atau `tag: "div"`.
+> - Key `"tag:name"` pada sub config kini ter-register sebagai `Card.name` (sebelumnya tersimpan dengan key mentah).
+> - Resolusi tag ada di satu tempat: `resolveSubEntry()` di `packages/domain/core/src/createComponent.ts`, dan harus selaras dengan `ResolveSubTag` (`types.ts`) serta `parse_sub_map` (`native/src/domain/transform.rs`).
+> - Transform Rust mengompilasi `variants`, `defaultVariants`, dan `compoundVariants` milik sub secara statis (dan `compoundVariants` komponen induk, yang sebelumnya dibuang diam-diam), serta membaca field induk tanpa menyisir blok `sub`. Sub yang memakai `sizes`/`states` belum dikompilasi statis; komponennya ditangani runtime JS.
+>
+> Detail ada di `CHANGELOG.md` bagian `[Unreleased]`.
 
 ---
 

@@ -5,7 +5,27 @@ Semua perubahan notable di project ini akan documented di file ini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 dan project ini mengikuti [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-14
+
+### ⚠️ Breaking
+
+- **Sub-component bentuk config dengan key polos tidak lagi dirender sebagai `<div>`.** Tag sekarang ditentukan dari key, sama seperti sub bentuk string: key polos berupa tag semantik memakai tag itu (`header` → `<header>`), selain itu `<span>`. Sebelumnya `canvas: { base, variants }` dirender `<div>`, sedangkan `canvas: "..."` dirender `<span>`, sehingga menambah `variants` mengganti elemen secara diam-diam. Untuk tetap `<div>`, tulis `"div:canvas"` atau `canvas: { tag: "div", ... }`. Sisi runtime JS, tipe (`types.ts`), dan transform Rust kini memakai aturan yang sama.
+
+### Fixed
+
+- **`"tag:name"` + object config (mis. `"span:status": { base, variants }`) tidak ter-register sebagai `Card.status`.** Runtime menyimpannya dengan key mentah `"span:status"` sehingga `Card.status` jatuh ke fallback `<span>` tanpa class. Tipe sudah menjanjikan `Card.status`; runtime kini sesuai.
+- **Transform compile-time (Rust) menjatuhkan `variants` milik sub dan salah memasangnya ke komponen induk.** `SubEntry` hanya menyimpan `tag` + `base`, dan pencarian `base:`/`variants:` menyisir seluruh config termasuk `sub` (sehingga `variants` sub terbaca sebagai variants induk, dan `base` sub bisa terbaca sebagai `base` induk bila `sub` ditulis lebih dulu). Sekarang `variants`, `defaultVariants`, dan `compoundVariants` milik sub dikompilasi statis (`props.x === "v"` → push class, `?? default`, prop variant tidak diteruskan ke DOM), dan field tingkat-atas induk dibaca dari config tanpa blok `sub` (`remove_obj_section`). Sub yang memakai `sizes`/`states` (tidak ada di tipe `SubComponentConfig`) belum dikompilasi statis: komponennya dilewati dan ditangani runtime JS, class-nya tetap dikumpulkan.
+- **Transform compile-time (Rust) membuang `compoundVariants` komponen object-config secara diam-diam.** `render_object_config_component` tidak punya penanganan compound sama sekali, jadi `tw.button({ variants, compoundVariants })` yang dikompilasi statis kehilangan compound-nya. Kini di-emit dengan semantik yang sama persis dengan `resolveCompound` runtime: `props[key] === value` (ketat; string/boolean/angka), semua kondisi harus cocok, hanya `props` yang dilihat (bukan `defaultVariants`). Catatan: prop yang hanya muncul sebagai kondisi compound dan bukan variant yang dideklarasikan tidak dihapus dari props DOM, sama seperti runtime.
+- **Warning React `displayName prop on a DOM element`** pada sub-component: Proxy tidak lagi mengembalikan Fallback untuk `defaultProps`, `propTypes`, `contextType`, `contextTypes`, `childContextTypes`.
+- **Binary native yang dibangun lokal ikut terpublish.** `files` memakai `tailwind-styled-native*.node`, sehingga salinan generik hasil `build:rust` (rilis 0.3.1: dibangun di Arch, meminta `GLIBC_2.43`) ikut terbungkus dan dimuat lebih dulu di semua platform. Pola `files` kini `tailwind-styled-native.*.node`.
+
+### Added
+
+- `tag` eksplisit pada config sub (`panel: { tag: "div", base: "..." }`), didukung runtime, tipe, dan Rust.
+- Tipe untuk bentuk grup per tag dengan config: `sub: { span: { status: { base, variants } } }`.
+- Peringatan dev (sekali per nama) saat sub-component yang tidak terdefinisi diakses; fallback `<span>` tetap dipertahankan.
+- `scripts/verify-native.mjs` (+ `prepublishOnly`): publish hanya dari CI, tanpa binary generik, magic bytes sesuai platform, dan versi GLIBC binary linux-gnu tidak melebihi `NATIVE_GLIBC_MAX` (default 2.28).
+- `publish.yml`: build linux-x64-gnu memakai `--use-napi-cross` seperti arm64.
 
 ### Status: 🚀 DEPLOYED & LIVE
 

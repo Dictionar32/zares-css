@@ -545,6 +545,36 @@ fn find_obj_section<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     extract_brace_inner(content, abs_after_brace)
 }
 
+/// Hapus seluruh blok `key: { ... }` dari sebuah object literal dan kembalikan sisanya.
+///
+/// Dipakai untuk membaca field tingkat-atas komponen induk (`base`, `variants`,
+/// `defaultVariants`, `sizes`, `states`) tanpa ikut menyisir isi `sub`. Tanpa ini,
+/// `variants:` / `base:` milik sebuah sub bisa terbaca sebagai milik induk.
+/// `key` hanya cocok bila didahului awal string, spasi, koma, atau `{`.
+fn remove_obj_section(content: &str, key: &str) -> String {
+    let search = format!("{}:", key);
+    let bytes = content.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = content[from..].find(&search) {
+        let pos = from + rel;
+        let prev_ok = pos == 0 || matches!(bytes[pos - 1], b' ' | b'\n' | b'\t' | b'\r' | b',' | b'{');
+        if prev_ok {
+            let after = &content[pos + search.len()..];
+            let trimmed = after.trim_start();
+            if trimmed.starts_with('{') {
+                let ws_len = after.len() - trimmed.len();
+                let inner_start = pos + search.len() + ws_len + 1; // +1 melewati `{`
+                if let Some(inner) = extract_brace_inner(content, inner_start) {
+                    let end = (inner_start + inner.len() + 1).min(content.len()); // +1 untuk `}`
+                    return format!("{}{}", &content[..pos], &content[end..]);
+                }
+            }
+        }
+        from = pos + search.len();
+    }
+    content.to_string()
+}
+
 /// Parse `{ key: \`classes\` }` (or regular quotes) → HashMap<key, normalised classes>.
 fn parse_flat_string_map(content: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -591,6 +621,214 @@ fn parse_nested_string_map(content: &str) -> HashMap<String, HashMap<String, Str
 struct SubEntry {
     tag: String,
     base: String,
+    /// `variants: { name: { value: "classes" } }` milik sub — dikompilasi statis
+    /// (`props.name === "value"` → push classes), sama seperti variants komponen induk.
+    variants: HashMap<String, HashMap<String, String>>,
+    /// `defaultVariants` milik sub (hanya nilai string, sama seperti komponen induk).
+    default_variants: HashMap<String, String>,
+    /// `compoundVariants` milik sub — dikompilasi statis, semantik sama dengan
+    /// `resolveCompound` di createComponent.ts.
+    compound: Vec<CompoundRule>,
+    /// `true` jika sub memakai fitur yang TIDAK dikompilasi statis di sini
+    /// (`sizes`, `states`). Me-rewrite komponen seperti ini akan membuang fitur itu
+    /// diam-diam, jadi komponen induknya dilewati dan diserahkan ke runtime JS
+    /// (`createComponent`), yang menanganinya penuh.
+    needs_runtime: bool,
+    /// Class dari `sizes`/`states` milik sub — hanya untuk safelist (`all_classes`),
+    /// tidak dipakai saat emit.
+    extra_classes: Vec<String>,
+}
+
+/// Satu aturan `compoundVariants`: `{ tone: "a", disabled: true, class: "..." }`.
+struct CompoundRule {
+    /// (nama prop, literal JS). Dicocokkan sebagai `props[nama] === literal`, sama
+    /// dengan `resolveCompound` di createComponent.ts: hanya props yang dilihat
+    /// (bukan `defaultVariants`), dan SEMUA kondisi harus cocok.
+    conditions: Vec<(String, String)>,
+    class: String,
+}
+
+/// Fitur object-config sub yang tidak bisa dikompilasi statis (lihat `SubEntry`).
+static RE_SUB_RUNTIME_FEATURE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\b(?:sizes|states)\s*:").unwrap()
+});
+
+/// Kumpulkan class dari `sizes`/`states` sebuah entri sub, untuk safelist.
+fn collect_sub_extra_classes(inner: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in ["sizes", "states"] {
+        if let Some(sec) = find_obj_section(inner, key) {
+            for cls in parse_flat_string_map(sec).values() {
+                out.extend(normalise_classes(cls));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Isi `[ ... ]` mulai dari `inner_start` (indeks tepat setelah `[`). Melewati isi
+/// string ("…", '…', `…`) supaya `[`/`]` di dalam class arbitrary (`bg-[#fff]`) tidak
+/// merusak hitungan kedalaman.
+fn extract_bracket_inner(content: &str, inner_start: usize) -> Option<&str> {
+    let s = &content[inner_start..];
+    let b = s.as_bytes();
+    let mut depth = 1i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' | b'`' => quote = Some(c),
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[..i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Inner content `[ ... ]` dari `key: [ ... ]` di dalam object literal.
+fn find_array_section<'a>(content: &'a str, key: &str) -> Option<&'a str> {
+    let search = format!("{}:", key);
+    let key_pos = content.find(&search)?;
+    let after = &content[key_pos + search.len()..];
+    let trimmed = after.trim_start();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let ws_len = after.len() - trimmed.len();
+    extract_bracket_inner(content, key_pos + search.len() + ws_len + 1)
+}
+
+/// Isi (tanpa kurung kurawal luar) setiap object `{ ... }` tingkat-atas di dalam sebuah array.
+fn split_top_level_objects(content: &str) -> Vec<&str> {
+    let b = content.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' | b'`' => quote = Some(c),
+            b'{' => {
+                if depth == 0 {
+                    start = i + 1;
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(&content[start..i]);
+                } else if depth < 0 {
+                    depth = 0;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+static RE_COMPOUND_CLASS_ENTRY: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"\bclass\s*:\s*(?:`([^`]*)`|"([^"]*)"|'([^']*)')"#).unwrap()
+});
+static RE_COMPOUND_COND: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(\w[\w-]*)\s*:\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`|(true|false)\b|(-?\d+(?:\.\d+)?)\b)"#)
+        .unwrap()
+});
+
+/// Parse `compoundVariants: [{ tone: "a", disabled: true, class: \`...\` }, ...]`.
+/// Aturan tanpa `class` dilewati (tidak punya efek). Kondisi string/boolean/angka
+/// diemit sebagai literal JS agar `===` berperilaku sama dengan runtime.
+fn parse_compound_variants(content: &str) -> Vec<CompoundRule> {
+    let inner = match find_array_section(content, "compoundVariants") {
+        Some(i) => i,
+        None => return Vec::new(),
+    };
+    let mut rules: Vec<CompoundRule> = Vec::new();
+    for obj in split_top_level_objects(inner) {
+        let class_raw = match RE_COMPOUND_CLASS_ENTRY.captures(obj) {
+            Some(c) => c
+                .get(1)
+                .or(c.get(2))
+                .or(c.get(3))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default(),
+            None => continue,
+        };
+        let class = normalise_classes(&class_raw).join(" ");
+        // Buang entri `class: ...` sebelum membaca kondisi, supaya isi class string
+        // (mis. `data-[x]:bg-red`) tidak terbaca sebagai pasangan key: value.
+        let rest = RE_COMPOUND_CLASS_ENTRY.replace(obj, "");
+        let mut conditions: Vec<(String, String)> = Vec::new();
+        for cap in RE_COMPOUND_COND.captures_iter(&rest) {
+            let literal = if let Some(m) = cap.get(2).or(cap.get(3)).or(cap.get(4)) {
+                serde_json_string(m.as_str())
+            } else if let Some(m) = cap.get(5) {
+                m.as_str().to_string()
+            } else {
+                cap[6].to_string()
+            };
+            conditions.push((cap[1].to_string(), literal));
+        }
+        rules.push(CompoundRule { conditions, class });
+    }
+    rules
+}
+
+/// Baris JS untuk `compoundVariants`: `if (props.a === "x" && ...) <var>.push("...");`.
+fn compound_push_lines(rules: &[CompoundRule], indent: &str, var: &str) -> Vec<String> {
+    rules
+        .iter()
+        .map(|r| {
+            let push = format!("{}.push({});", var, serde_json_string(&r.class));
+            if r.conditions.is_empty() {
+                format!("{}{}", indent, push)
+            } else {
+                let cond = r
+                    .conditions
+                    .iter()
+                    .map(|(k, v)| format!("props.{} === {}", k, v))
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                format!("{}if ({}) {}", indent, cond, push)
+            }
+        })
+        .collect()
 }
 
 /// Parse the `sub: { key: { tag: "...", base: \`...\` }, ... }` block.
@@ -656,7 +894,18 @@ fn parse_sub_map(content: &str) -> HashMap<String, SubEntry> {
         if let Some(classes_raw) = cap.get(3).or_else(|| cap.get(4)).or_else(|| cap.get(5)) {
             // Shorthand string form
             let base = normalise_classes(classes_raw.as_str()).join(" ");
-            result.insert(sub_name, SubEntry { tag, base });
+            result.insert(
+                sub_name,
+                SubEntry {
+                    tag,
+                    base,
+                    variants: HashMap::new(),
+                    default_variants: HashMap::new(),
+                    compound: Vec::new(),
+                    needs_runtime: false,
+                    extra_classes: Vec::new(),
+                },
+            );
             search_from = abs_end;
         } else {
             // Object form — abs_end is right after the opening `{`
@@ -666,7 +915,30 @@ fn parse_sub_map(content: &str) -> HashMap<String, SubEntry> {
                     let obj_tag = extract_string_for_key(inner, "tag").unwrap_or(tag);
                     let base_raw = extract_string_for_key(inner, "base").unwrap_or_default();
                     let base = normalise_classes(&base_raw).join(" ");
-                    result.insert(sub_name, SubEntry { tag: obj_tag, base });
+                    let variants = find_obj_section(inner, "variants")
+                        .map(parse_nested_string_map)
+                        .unwrap_or_default();
+                    let default_variants = find_obj_section(inner, "defaultVariants")
+                        .map(parse_flat_string_map)
+                        .unwrap_or_default();
+                    let needs_runtime = RE_SUB_RUNTIME_FEATURE.is_match(inner);
+                    let extra_classes = if needs_runtime {
+                        collect_sub_extra_classes(inner)
+                    } else {
+                        Vec::new()
+                    };
+                    result.insert(
+                        sub_name,
+                        SubEntry {
+                            tag: obj_tag,
+                            base,
+                            variants,
+                            default_variants,
+                            compound: parse_compound_variants(inner),
+                            needs_runtime,
+                            extra_classes,
+                        },
+                    );
                     search_from = abs_end + inner_len + 1;
                 }
                 None => break,
@@ -691,6 +963,7 @@ fn render_object_config_component(
     default_variants: &HashMap<String, String>,
     sizes: &HashMap<String, String>,
     states: &HashMap<String, String>,
+    compound: &[CompoundRule],
     sub: &HashMap<String, SubEntry>,
     dynamic_props: &[(String, String)],
 ) -> String {
@@ -753,6 +1026,9 @@ fn render_object_config_component(
             ));
         }
     }
+
+    // compoundVariants — setelah variants/sizes, sebelum states (urutan sama dengan runtime)
+    body.extend(compound_push_lines(compound, "  ", "_cls"));
 
     // Boolean state prop checks
     let mut state_keys: Vec<String> = Vec::new();
@@ -819,13 +1095,51 @@ fn render_object_config_component(
     sorted_sub.sort_by_key(|(k, _)| k.as_str());
     for (sub_name, entry) in sorted_sub {
         let sub_fn = format!("_Tw_{}_{}", comp_name, sub_name);
-        iife.push(format!(
-            "  _c.{sub_name} = React.forwardRef(function {sub_fn}(props, ref) {{\n    var _sc = [{base_json}];\n    if (props.className) _sc.push(props.className);\n    var _sp = Object.assign({{}}, props); delete _sp.className;\n    return React.createElement(\"{tag}\", Object.assign({{ref: ref}}, _sp, {{className: _sc.filter(Boolean).join(\" \")}}));\n  }});",
+        let mut sb: Vec<String> = Vec::new();
+        sb.push(format!(
+            "  _c.{sub_name} = React.forwardRef(function {sub_fn}(props, ref) {{",
             sub_name = sub_name,
             sub_fn = sub_fn,
-            base_json = serde_json_string(&entry.base),
+        ));
+        sb.push(format!("    var _sc = [{}];", serde_json_string(&entry.base)));
+
+        // Variants sub — pola sama dengan komponen induk, termasuk `?? default`.
+        let mut sub_variant_keys: Vec<String> = Vec::new();
+        let mut sorted_sub_variants: Vec<_> = entry.variants.iter().collect();
+        sorted_sub_variants.sort_by_key(|(k, _)| k.as_str());
+        for (variant_name, variant_values) in &sorted_sub_variants {
+            sub_variant_keys.push(variant_name.to_string());
+            let prop_expr = if let Some(default_val) = entry.default_variants.get(*variant_name) {
+                format!("(props.{} ?? {})", variant_name, serde_json_string(default_val))
+            } else {
+                format!("props.{}", variant_name)
+            };
+            let mut sorted_values: Vec<_> = variant_values.iter().collect();
+            sorted_values.sort_by_key(|(k, _)| k.as_str());
+            for (value, classes) in sorted_values {
+                sb.push(format!(
+                    "    if ({} === {}) _sc.push({});",
+                    prop_expr,
+                    serde_json_string(value),
+                    serde_json_string(classes),
+                ));
+            }
+        }
+
+        sb.extend(compound_push_lines(&entry.compound, "    ", "_sc"));
+        sb.push("    if (props.className) _sc.push(props.className);".to_string());
+        // Props variant tidak boleh sampai ke elemen DOM.
+        let mut sub_deletes = String::from("delete _sp.className;");
+        for k in &sub_variant_keys {
+            sub_deletes.push_str(&format!(" delete _sp.{};", k));
+        }
+        sb.push(format!("    var _sp = Object.assign({{}}, props); {}", sub_deletes));
+        sb.push(format!(
+            "    return React.createElement(\"{tag}\", Object.assign({{ref: ref}}, _sp, {{className: _sc.filter(Boolean).join(\" \")}}));",
             tag = entry.tag,
         ));
+        sb.push("  });".to_string());
+        iife.push(sb.join("\n"));
     }
 
     iife.push("  return _c;".to_string());
@@ -1334,9 +1648,15 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
                 .map(|(name, _)| name.clone())
                 .unwrap_or_else(|| format!("Tw_{}", tag));
 
+            // Field tingkat-atas komponen induk dibaca dari config TANPA blok `sub`.
+            // Pencarian `base:` / `variants:` / dst. menyisir seluruh teks, jadi tanpa
+            // ini `variants:` milik sub terbaca sebagai variants induk (dan `base:` sub
+            // bisa terbaca sebagai base induk bila `sub` ditulis lebih dulu).
+            let top_content = remove_obj_section(&obj_content, "sub");
+
             // Parse fields
             let mut comp_dyn_props: Vec<(String, String)> = Vec::new();
-            let base_raw = extract_string_for_key(&obj_content, "base").unwrap_or_default();
+            let base_raw = extract_string_for_key(&top_content, "base").unwrap_or_default();
             let base_classes = resolve_dynamic_classes(
                 &normalise_classes(&base_raw).join(" "),
                 &comp_name,
@@ -1345,7 +1665,7 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
                 &mut comp_dyn_props,
             );
 
-            let mut variants = find_obj_section(&obj_content, "variants")
+            let mut variants = find_obj_section(&top_content, "variants")
                 .map(parse_nested_string_map)
                 .unwrap_or_default();
             for (variant_key, opts) in variants.iter_mut() {
@@ -1361,22 +1681,34 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
                 }
             }
 
-            let default_variants = find_obj_section(&obj_content, "defaultVariants")
+            let default_variants = find_obj_section(&top_content, "defaultVariants")
                 .map(parse_flat_string_map)
                 .unwrap_or_default();
 
-            let mut sizes = find_obj_section(&obj_content, "sizes")
+            let mut sizes = find_obj_section(&top_content, "sizes")
                 .map(parse_flat_string_map)
                 .unwrap_or_default();
             for (k, v) in sizes.iter_mut() {
                 *v = resolve_dynamic_classes(v, &comp_name, Some(k), &mut dynamic_css, &mut comp_dyn_props);
             }
 
-            let mut states = find_obj_section(&obj_content, "states")
+            let mut states = find_obj_section(&top_content, "states")
                 .map(parse_flat_string_map)
                 .unwrap_or_default();
             for (k, v) in states.iter_mut() {
                 *v = resolve_dynamic_classes(v, &comp_name, Some(k), &mut dynamic_css, &mut comp_dyn_props);
+            }
+
+            let mut compound = parse_compound_variants(&top_content);
+            for (i, rule) in compound.iter_mut().enumerate() {
+                let scope = format!("compound-{}", i);
+                rule.class = resolve_dynamic_classes(
+                    &rule.class,
+                    &comp_name,
+                    Some(&scope),
+                    &mut dynamic_css,
+                    &mut comp_dyn_props,
+                );
             }
 
             let mut sub = find_obj_section(&obj_content, "sub")
@@ -1390,6 +1722,28 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
                     &mut dynamic_css,
                     &mut comp_dyn_props,
                 );
+                for (i, rule) in entry.compound.iter_mut().enumerate() {
+                    let scope = format!("{}-compound-{}", sub_name, i);
+                    rule.class = resolve_dynamic_classes(
+                        &rule.class,
+                        &comp_name,
+                        Some(&scope),
+                        &mut dynamic_css,
+                        &mut comp_dyn_props,
+                    );
+                }
+                for (variant_key, opts) in entry.variants.iter_mut() {
+                    for (opt_key, cls) in opts.iter_mut() {
+                        let scope = format!("{}-{}-{}", sub_name, variant_key, opt_key);
+                        *cls = resolve_dynamic_classes(
+                            cls,
+                            &comp_name,
+                            Some(&scope),
+                            &mut dynamic_css,
+                            &mut comp_dyn_props,
+                        );
+                    }
+                }
             }
 
             // Dedup by source prop name (first occurrence wins) — if the same
@@ -1403,6 +1757,7 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
             // Skip if the object is empty / not a TwConfig
             if base_classes.is_empty()
                 && variants.is_empty()
+                && compound.is_empty()
                 && sizes.is_empty()
                 && states.is_empty()
                 && sub.is_empty()
@@ -1418,6 +1773,9 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
                     all_classes.extend(normalise_classes(cls));
                 }
             }
+            for rule in &compound {
+                all_classes.extend(normalise_classes(&rule.class));
+            }
             for cls in sizes.values() {
                 all_classes.extend(normalise_classes(cls));
             }
@@ -1426,6 +1784,15 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
             }
             for entry in sub.values() {
                 all_classes.extend(normalise_classes(&entry.base));
+                for opts in entry.variants.values() {
+                    for cls in opts.values() {
+                        all_classes.extend(normalise_classes(cls));
+                    }
+                }
+                for rule in &entry.compound {
+                    all_classes.extend(normalise_classes(&rule.class));
+                }
+                all_classes.extend(entry.extra_classes.iter().cloned());
             }
 
             // Pengaman: lewati penggantian statis jika binding ini nantinya dirangkai (chained)
@@ -1445,7 +1812,16 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
             ))
             .map(|re| re.is_match(&snap))
             .unwrap_or(false);
-            if is_chained {
+            // Pengaman kedua: sub dengan sizes/states belum bisa dikompilasi statis di
+            // sini (`variants`/`defaultVariants`/`compoundVariants` sub sudah, lewat
+            // `render_object_config_component`). Jika di-rewrite, fitur itu terbuang
+            // diam-diam. Lewati rewrite supaya runtime JS (`createComponent`) yang
+            // menanganinya. Class-nya tetap dikumpulkan ke `all_classes` di atas, sama
+            // seperti jalur `is_chained`; perlu dicatat bahwa `classes` hanya
+            // dikembalikan bila file punya rewrite lain (`changed == true`), sesuai
+            // early-return di bawah.
+            let sub_needs_runtime = sub.values().any(|e| e.needs_runtime);
+            if is_chained || sub_needs_runtime {
                 search_from = paren_end + 1;
                 continue;
             }
@@ -1461,6 +1837,7 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
                 &default_variants,
                 &sizes,
                 &states,
+                &compound,
                 &sub,
                 &comp_dyn_props,
             );
@@ -1621,5 +1998,301 @@ const Button = tw.button({
         println!("---- CLASSES (object) ----\n{:?}", result.classes);
         let has_css_var = result.code.contains("var(--");
         println!("---- HAS CSS VAR IN OBJECT OUTPUT? {} ----", has_css_var);
+    }
+
+    // ── sub-component object config: tag resolution + variants ────────────────
+
+    #[test]
+    fn parse_sub_map_resolves_tag_like_js_runtime() {
+        let content = r#"
+            "span:status": { base: `mt-4 rounded-full`, variants: { status: { menunggu: `bg-amber-100` } }, defaultVariants: { status: "menunggu" } },
+            canvas: { base: `p-6` },
+            header: { base: `px-4` },
+            box: { tag: "div", base: `p-2` },
+            "h2:title": `text-xl`,
+        "#;
+        let map = parse_sub_map(content);
+
+        // prefix "tag:name" → name tanpa prefix, tag dari prefix
+        let status = map.get("status").expect("status registered by name, not raw key");
+        assert_eq!(status.tag, "span");
+        assert!(!map.contains_key("span:status"));
+        // variants + defaultVariants sub dikompilasi statis (tidak perlu runtime JS)
+        assert!(!status.needs_runtime);
+        assert_eq!(status.variants["status"]["menunggu"], "bg-amber-100");
+        assert_eq!(status.default_variants["status"], "menunggu");
+
+        // key polos non-semantik → span (sama dengan runtime JS dan types.ts)
+        assert_eq!(map.get("canvas").unwrap().tag, "span");
+        // key polos semantik → tag itu sendiri
+        assert_eq!(map.get("header").unwrap().tag, "header");
+        // field `tag` eksplisit menang
+        assert_eq!(map.get("box").unwrap().tag, "div");
+        // string shorthand tetap
+        assert_eq!(map.get("title").unwrap().tag, "h2");
+        assert!(!map.get("title").unwrap().needs_runtime);
+        assert!(!map.get("canvas").unwrap().needs_runtime);
+    }
+
+    #[test]
+    fn parse_sub_map_flags_features_that_need_runtime() {
+        let content = r#"
+            "span:b": { base: `x`, sizes: { sm: `text-sm` } },
+            "span:c": { base: `x`, states: { active: `ring-2` } },
+            "span:d": { base: `x`, compoundVariants: [{ tone: "x", class: `bg-red-500` }] },
+        "#;
+        let map = parse_sub_map(content);
+        for name in ["b", "c"] {
+            assert!(map.get(name).unwrap().needs_runtime, "{} harus needs_runtime", name);
+        }
+        assert!(map.get("b").unwrap().extra_classes.iter().any(|c| c == "text-sm"));
+        assert!(map.get("c").unwrap().extra_classes.iter().any(|c| c == "ring-2"));
+        // compoundVariants sub dikompilasi statis, tidak perlu runtime JS
+        let d = map.get("d").unwrap();
+        assert!(!d.needs_runtime);
+        assert_eq!(d.compound.len(), 1);
+        assert_eq!(d.compound[0].class, "bg-red-500");
+    }
+
+    #[test]
+    fn parse_compound_variants_handles_literals_and_tricky_class_strings() {
+        let content = r#"
+            base: `x`,
+            compoundVariants: [
+              { tone: "primary", size: 'lg', class: `bg-[#fff] data-[state=open]:ring-2` },
+              { disabled: true, count: 3, class: "opacity-50" },
+              { class: `always-on` },
+              { tone: "primary" },
+            ],
+            defaultVariants: { tone: "primary" },
+        "#;
+        let rules = parse_compound_variants(content);
+        // aturan tanpa `class` dilewati
+        assert_eq!(rules.len(), 3);
+
+        assert_eq!(
+            rules[0].conditions,
+            vec![("tone".to_string(), "\"primary\"".to_string()), ("size".to_string(), "\"lg\"".to_string())]
+        );
+        // `[`/`]` dan `key:value` di dalam class string tidak merusak parsing
+        assert!(rules[0].class.contains("bg-[#fff]"), "{}", rules[0].class);
+        assert!(rules[0].class.contains("data-[state=open]:ring-2"), "{}", rules[0].class);
+
+        assert_eq!(
+            rules[1].conditions,
+            vec![("disabled".to_string(), "true".to_string()), ("count".to_string(), "3".to_string())]
+        );
+        assert!(rules[2].conditions.is_empty());
+
+        let lines = compound_push_lines(&rules, "  ", "_cls");
+        assert_eq!(lines[1], r#"  if (props.disabled === true && props.count === 3) _cls.push("opacity-50");"#);
+        assert_eq!(lines[2], r#"  _cls.push("always-on");"#);
+        // tanpa compoundVariants → kosong
+        assert!(parse_compound_variants("base: `x`").is_empty());
+    }
+
+    #[test]
+    fn parent_compound_variants_are_compiled_statically() {
+        let src = r#"
+const Button = tw.button({
+  base: `px-4`,
+  variants: { tone: { primary: `bg-blue-600`, ghost: `bg-transparent` }, size: { sm: `text-sm`, lg: `text-lg` } },
+  compoundVariants: [{ tone: "primary", size: "lg", class: `shadow-lg` }],
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        assert!(result.changed, "{}", result.code);
+        assert!(
+            result.code.contains(r#"if (props.tone === "primary" && props.size === "lg") _cls.push("shadow-lg");"#),
+            "compoundVariants induk harus di-emit:\n{}",
+            result.code
+        );
+        assert!(result.classes.iter().any(|c| c == "shadow-lg"), "{:?}", result.classes);
+    }
+
+    #[test]
+    fn sub_compound_variants_are_compiled_statically_in_the_sub_only() {
+        let src = r#"
+const Card = tw.article({
+  base: `p-5`,
+  compoundVariants: [{ kind: "x", class: `PARENT-COMPOUND` }],
+  sub: {
+    "span:status": {
+      base: `rounded-full`,
+      variants: { status: { menunggu: `bg-amber-100`, selesai: `bg-emerald-100` } },
+      compoundVariants: [{ status: "menunggu", urgent: true, class: `ring-2 ring-amber-300` }],
+    },
+  },
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        assert!(result.code.contains("_Tw_Card_status"), "{}", result.code);
+        let (parent, sub_part) = result.code.split_once("_c.status").expect(&result.code);
+        // compound induk hanya di induk, compound sub hanya di sub
+        assert!(parent.contains("PARENT-COMPOUND"), "{}", result.code);
+        assert!(!sub_part.contains("PARENT-COMPOUND"), "{}", result.code);
+        assert!(!parent.contains("ring-amber-300"), "{}", result.code);
+        assert!(
+            sub_part.contains(r#"if (props.status === "menunggu" && props.urgent === true) _sc.push("ring-2 ring-amber-300");"#),
+            "{}",
+            result.code
+        );
+        // `urgent` bukan variant → tidak dihapus dari props; `status` dihapus
+        assert!(sub_part.contains("delete _sp.status;"), "{}", result.code);
+        assert!(!sub_part.contains("delete _sp.urgent;"), "{}", result.code);
+        assert!(result.classes.iter().any(|c| c == "ring-amber-300"), "{:?}", result.classes);
+    }
+
+    #[test]
+    fn remove_obj_section_strips_only_the_named_block() {
+        let src = r#"base: `a`, sub: { x: { base: `b`, variants: { v: { k: `c` } } } }, variants: { size: { sm: `d` } }"#;
+        let top = remove_obj_section(src, "sub");
+        assert!(!top.contains("variants: { v:"), "{}", top);
+        assert!(!top.contains("`b`"), "{}", top);
+        assert!(top.contains("base: `a`"), "{}", top);
+        assert!(top.contains("size: { sm: `d` }"), "{}", top);
+        // key yang tidak ada → tidak berubah
+        assert_eq!(remove_obj_section("base: `a`", "sub"), "base: `a`");
+        // `sub:` di tengah kata tidak ikut terhapus
+        assert_eq!(remove_obj_section("subsub: { x: `y` }", "sub"), "subsub: { x: `y` }");
+    }
+
+    #[test]
+    fn object_config_with_sub_variants_is_compiled_statically() {
+        let src = r#"
+const ComplaintCard = tw.article({
+  base: `rounded-xl p-5`,
+  sub: {
+    "span:status": {
+      base: `mt-4 rounded-full`,
+      variants: { status: { menunggu: `bg-amber-100 text-amber-700`, selesai: `bg-emerald-100` } },
+    },
+  },
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        assert!(result.changed, "{}", result.code);
+        assert!(result.code.contains("_Tw_ComplaintCard_status"), "{}", result.code);
+
+        // Variants harus ada di komponen SUB, bukan di komponen induk.
+        let (parent, sub_part) = result
+            .code
+            .split_once("_c.status")
+            .expect("sub status harus di-emit sebagai _c.status");
+        assert!(
+            !parent.contains("props.status"),
+            "induk tidak boleh memakai variants milik sub:\n{}",
+            result.code
+        );
+        assert!(
+            sub_part.contains(r#"if (props.status === "menunggu") _sc.push("bg-amber-100 text-amber-700");"#),
+            "{}",
+            result.code
+        );
+        assert!(sub_part.contains(r#"if (props.status === "selesai") _sc.push("bg-emerald-100");"#), "{}", result.code);
+        // prop variant tidak diteruskan ke DOM, tag sesuai prefix
+        assert!(sub_part.contains("delete _sp.status;"), "{}", result.code);
+        assert!(sub_part.contains(r#"React.createElement("span""#), "{}", result.code);
+        // class sub variants masuk safelist
+        assert!(result.classes.iter().any(|c| c == "bg-amber-100"), "{:?}", result.classes);
+        assert!(result.classes.iter().any(|c| c == "bg-emerald-100"), "{:?}", result.classes);
+    }
+
+    #[test]
+    fn sub_default_variants_use_nullish_coalescing() {
+        let src = r#"
+const Card = tw.article({
+  base: `p-5`,
+  sub: {
+    "span:status": {
+      base: `rounded-full`,
+      variants: { status: { menunggu: `bg-amber-100`, selesai: `bg-emerald-100` } },
+      defaultVariants: { status: "menunggu" },
+    },
+  },
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        assert!(
+            result.code.contains(r#"if ((props.status ?? "menunggu") === "menunggu")"#),
+            "{}",
+            result.code
+        );
+    }
+
+    #[test]
+    fn parent_does_not_steal_sub_variants_or_base_regardless_of_order() {
+        // `sub` ditulis SEBELUM variants/base induk: pencarian lama menyisir seluruh
+        // teks sehingga variants/base sub terbaca sebagai milik induk.
+        let src = r#"
+const Card = tw.article({
+  sub: { "span:status": { base: `SUBBASE`, variants: { status: { menunggu: `bg-amber-100` } } } },
+  variants: { size: { sm: `p-2`, lg: `p-6` } },
+  base: `PARENTBASE`,
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        let (parent, sub_part) = result.code.split_once("_c.status").expect(&result.code);
+        assert!(parent.contains("PARENTBASE"), "{}", result.code);
+        assert!(!parent.contains("SUBBASE"), "{}", result.code);
+        assert!(parent.contains(r#"props.size === "sm""#), "{}", result.code);
+        assert!(!parent.contains("props.status"), "{}", result.code);
+        assert!(sub_part.contains("SUBBASE"), "{}", result.code);
+        assert!(sub_part.contains(r#"props.status === "menunggu""#), "{}", result.code);
+    }
+
+    #[test]
+    fn parent_without_base_does_not_inherit_sub_base() {
+        let src = r#"
+const Card = tw.div({
+  variants: { size: { sm: `p-2` } },
+  sub: { "span:tag": { base: `SUBBASE` } },
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        let (parent, _) = result.code.split_once("_c.tag").expect(&result.code);
+        assert!(!parent.contains("SUBBASE"), "{}", result.code);
+    }
+
+    #[test]
+    fn object_config_with_sub_sizes_is_not_statically_rewritten() {
+        // `Plain` ikut di file yang sama agar `changed == true` (jika tidak ada
+        // rewrite sama sekali, transform_source mengembalikan classes kosong).
+        let src = r#"
+const Plain = tw.div({ base: `p-1` });
+const ComplaintCard = tw.article({
+  base: `rounded-xl p-5`,
+  sub: {
+    "span:status": {
+      base: `mt-4`,
+      variants: { status: { menunggu: `bg-amber-100` } },
+      sizes: { sm: `text-sm`, lg: `text-lg` },
+    },
+  },
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        // sizes sub belum dikompilasi statis → runtime JS yang menangani.
+        assert!(!result.code.contains("_Tw_ComplaintCard"), "{}", result.code);
+        assert!(result.code.contains("tw.article("), "{}", result.code);
+        // Komponen biasa di file yang sama tetap di-rewrite.
+        assert!(result.code.contains("_Tw_Plain"), "{}", result.code);
+        // Class tetap masuk safelist (variants + sizes).
+        assert!(result.classes.iter().any(|c| c == "bg-amber-100"), "{:?}", result.classes);
+        assert!(result.classes.iter().any(|c| c == "text-lg"), "{:?}", result.classes);
+    }
+
+    #[test]
+    fn object_config_with_plain_sub_is_still_statically_rewritten() {
+        let src = r#"
+const Card = tw.article({
+  base: `rounded-xl p-5`,
+  sub: { "h2:title": `text-xl font-semibold` },
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        assert!(result.code.contains("_Tw_Card"), "jalur statis harus tetap jalan:\n{}", result.code);
+        // Emit sub tanpa variants tidak berubah bentuknya.
+        assert!(result.code.contains("var _sp = Object.assign({}, props); delete _sp.className;"), "{}", result.code);
     }
 }

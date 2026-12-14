@@ -7,6 +7,7 @@
   "include": [
     "src",
     "tests/subcomponent-types.test.ts",
+    "tests/sub-object-config-types.test.ts",
     "tests/event-type-inference.test.ts",
     "tests/preservation.test.ts"
   ]

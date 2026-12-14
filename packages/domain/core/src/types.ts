@@ -118,9 +118,17 @@ export type InferDynamicProps<T extends ComponentConfig> = {
 // ── Sub-component Config ──────────────────────────────────────────────────────
 /**
  * Sub-component config bisa berupa:
- * - string: "font-bold text-lg" → render <span> dengan classes
+ * - string: "font-bold text-lg" → render elemen sesuai aturan tag di bawah
  * - Record<componentName, string>: nested HTML tag dengan component names dan classes
  * - Record<componentName, SubComponentConfig>: nested HTML tag dengan component names dan full variant config
+ * - SubComponentConfig langsung: satu sub-component dengan `base`/`variants` sendiri
+ *
+ * Aturan tag (sama untuk string maupun config, jadi menambah `variants` ke sub tidak
+ * mengganti elemen yang dirender), berurutan:
+ *   1. field `tag` eksplisit di config
+ *   2. prefix "tag:name" pada key
+ *   3. key polos berupa tag semantik (header, h2, button, ...) → tag itu sendiri
+ *   4. selain itu → span
  *
  * @example
  * sub: {
@@ -128,10 +136,14 @@ export type InferDynamicProps<T extends ComponentConfig> = {
  *   header: { topBar: "bg-gray-900" },       // → <header> dipanggil Card.topBar
  *   h2: { title: "text-xl font-bold" },      // → <h2> dipanggil Card.title
  *   section: { content: "px-6 py-4" },       // → <section> dipanggil Card.content
- *   canvas: { base: "p-6", variants: { layout: { wrap: "gap-4", column: "gap-0" } } }  // → <div> dengan variants
+ *   "span:status": { base: "rounded-full", variants: { status: { ok: "bg-green-100" } } }, // → <span> Card.status
+ *   canvas: { base: "p-6", variants: { layout: { wrap: "gap-4" } } },                      // → <span> Card.canvas
+ *   panel: { tag: "div", base: "p-6" },      // → <div> Card.panel (tag eksplisit)
  * }
  */
 export interface SubComponentConfig {
+  /** Tag HTML eksplisit; menang atas prefix "tag:name" dan tag dari key. */
+  tag?: HtmlTagName
   base?: string
   variants?: Record<string, Record<string, string>>
   defaultVariants?: Record<string, string | number | boolean>
@@ -265,8 +277,8 @@ export type InferSubFromConfig<C extends ComponentConfig> =
     ? K extends string
     ? ExtractSubName<K>         // direct SubComponentConfig, name = key itself
     : never
-    : S[K] extends Record<infer N extends string, string>
-    ? N                         // nested named-group → nested keys
+    : S[K] extends Record<infer N extends string, string | SubComponentConfig>
+    ? N                         // nested named-group → nested keys (string atau config)
     : never
   }[keyof S]
   : never
@@ -288,14 +300,20 @@ export type SemanticSubTag =
   | "blockquote" | "pre" | "code" | "em" | "strong" | "small"
 
 /**
- * Resolve tag HTML dari satu sub-key string — mirror logic `parseSubKey()` runtime
- * di createComponent.ts:
+ * Resolve tag HTML dari satu entri sub — mirror `resolveSubEntry()` runtime di
+ * createComponent.ts dan `parse_sub_map` di native/src/domain/transform.rs:
+ * - config `{ tag: "div", ... }` → tag eksplisit di value menang
  * - "a:link"  → tag eksplisit sebelum colon ("a")
  * - "header"  → bare key, fallback ke key itu sendiri kalau termasuk SemanticSubTag
  * - "icon"    → bare key, bukan semantic tag → fallback "span" (default runtime)
  */
-type ResolveSubTag<K extends string> =
-  K extends `${infer Tag}:${string}`
+type ResolveSubTag<K extends string, V = unknown> =
+  V extends { tag: infer T }
+  // `tag` literal ("a") → tag persis. `tag` yang melebar jadi `string` (TypeScript
+  // melebarkan literal di dalam config object tanpa `as const`) → tag sebenarnya tidak
+  // diketahui, jadi props dilonggarkan ke HtmlTagName, bukan menebak "span".
+  ? T extends HtmlTagName ? T : HtmlTagName
+  : K extends `${infer Tag}:${string}`
   ? Tag extends HtmlTagName ? Tag : "span"
   : K extends SemanticSubTag
   ? K
@@ -323,9 +341,13 @@ export type InferSubTagsFromConfig<C extends ComponentConfig> =
       ? S[K] extends string
       ? { [N in ExtractSubName<K>]: ResolveSubTag<K> }
       : IsDirectSubConfig<S[K]> extends true
-      ? { [N in ExtractSubName<K>]: ResolveSubTag<K> }
-      : S[K] extends Record<string, string>
-      ? { [N in keyof S[K]]: K extends HtmlTagName ? K : "span" }
+      ? { [N in ExtractSubName<K>]: ResolveSubTag<K, S[K]> }
+      : S[K] extends Record<string, string | SubComponentConfig>
+      ? {
+        [N in keyof S[K]]: S[K][N] extends { tag: infer T }
+        ? (T extends HtmlTagName ? T : HtmlTagName)  // tag eksplisit pada entri config menang atas tag grup
+        : K extends HtmlTagName ? K : "span"
+      }
       : never
       : never
     }[keyof S]
@@ -351,6 +373,12 @@ export type InferSubVariantsFromConfig<C extends ComponentConfig> =
       ? S[K] extends { variants?: infer V }
       ? { [N in ExtractSubName<K>]: InferVariantPropsFromVariantsMap<V> }
       : Record<never, never>
+      : S[K] extends Record<string, string | SubComponentConfig>
+      ? {
+        // nested named-group: ambil hanya entri config yang punya `variants`
+        [N in keyof S[K] & string as S[K][N] extends { variants: unknown } ? N : never]:
+        S[K][N] extends { variants: infer V } ? InferVariantPropsFromVariantsMap<V> : never
+      }
       : Record<never, never>
       : Record<never, never>
     }[keyof S]
@@ -400,7 +428,16 @@ export type TwSubComponentAccessor<
   Tag extends HtmlTagName = "span",
   ExtraProps extends Record<string, unknown> = Record<never, never>
 > =
-  React.FC<Omit<React.ComponentPropsWithoutRef<Tag>, "ref" | keyof ExtraProps> & ExtraProps & {
+  // Tag tidak diketahui (union HtmlTagName penuh, mis. `tag` eksplisit yang melebar jadi
+  // `string`): `Omit` pada union props runtuh ke key yang sama saja, jadi pakai props HTML
+  // umum + index signature longgar. Props variant (ExtraProps) tetap diketatkan.
+  HtmlTagName extends Tag
+  ? React.FC<Omit<React.HTMLAttributes<HTMLElement>, keyof ExtraProps> & ExtraProps & {
+    children?: React.ReactNode
+    className?: string
+    [key: string]: unknown
+  }>
+  : React.FC<Omit<React.ComponentPropsWithoutRef<Tag>, "ref" | keyof ExtraProps> & ExtraProps & {
     children?: React.ReactNode
     className?: string
   }>

@@ -83,15 +83,84 @@ describe("createComponent() sub-component object config with variants", () => {
     assert.ok(done.props.className.includes("bg-emerald-100"), done.props.className)
   })
 
-  it("keeps defaulting to <div> for an unprefixed key with base/variants", () => {
+  it("resolves tag by the same rule for string and config values (unprefixed key)", () => {
     if (!createComponent) return
 
     const Card = createComponent("article", {
       base: "p-5",
-      sub: { canvas: { base: "p-6", variants: { layout: { wrap: "gap-4" } } } },
+      sub: {
+        // non-semantik → span (sebelumnya config jatuh ke <div>, string ke <span>)
+        canvas: { base: "p-6", variants: { layout: { wrap: "gap-4" } } },
+        // semantik → tag itu sendiri
+        header: { base: "px-4", variants: { tone: { primary: "bg-blue-50" } } },
+        // string tetap span
+        icon: "w-4 h-4",
+      },
     })
-    const el = renderComponent(Card.canvas, { layout: "wrap" })
-    assert.equal(el.type, "div")
-    assert.ok(el.props.className.includes("gap-4"), el.props.className)
+
+    const canvas = renderComponent(Card.canvas, { layout: "wrap" })
+    assert.equal(canvas.type, "span")
+    assert.ok(canvas.props.className.includes("gap-4"), canvas.props.className)
+
+    const header = renderComponent(Card.header, { tone: "primary" })
+    assert.equal(header.type, "header")
+    assert.ok(header.props.className.includes("bg-blue-50"), header.props.className)
+
+    assert.equal(renderComponent(Card.icon, {}).type, "span")
+  })
+
+  it("explicit `tag` field wins over prefix and key", () => {
+    if (!createComponent) return
+
+    const Card = createComponent("article", {
+      base: "p-5",
+      sub: {
+        panel: { tag: "div", base: "p-2", variants: { tone: { x: "bg-x" } } },
+        "span:badge": { tag: "strong", base: "font-bold", variants: { tone: { x: "bg-y" } } },
+      },
+    })
+    assert.equal(renderComponent(Card.panel, { tone: "x" }).type, "div")
+    assert.equal(renderComponent(Card.badge, { tone: "x" }).type, "strong")
+  })
+
+  it("nested tag group supports config entries with variants", () => {
+    if (!createComponent) return
+
+    const Card = createComponent("article", {
+      base: "p-5",
+      sub: { span: { status: { base: "mt-4", variants: { status: { menunggu: "bg-amber-100" } } } } },
+    })
+    const el = renderComponent(Card.status, { status: "menunggu" })
+    assert.equal(el.type, "span")
+    assert.ok(el.props.className.includes("bg-amber-100"), el.props.className)
+  })
+
+  it("warns once in dev when accessing an undefined sub-component, still falls back", () => {
+    if (!createComponent) return
+
+    const Card = createComponent("article", {
+      base: "p-5",
+      sub: { "span:status": { base: "x", variants: { status: { a: "b" } } } },
+    })
+    const calls = []
+    const original = console.warn
+    console.warn = (...args) => calls.push(args.join(" "))
+    try {
+      // sub yang ada → tidak warn
+      void Card.status
+      // key mentah "span:status" bukan nama akses → harus warn
+      void Card.statu
+      void Card.statu
+      // properti internal React → tidak warn
+      void Card.defaultProps
+      void Card.toJSON
+    } finally {
+      console.warn = original
+    }
+    assert.equal(calls.length, 1, calls.join("\n"))
+    assert.ok(calls[0].includes("statu"), calls[0])
+    assert.ok(calls[0].includes("status"), "pesan harus mencantumkan sub yang terdaftar: " + calls[0])
+    // fallback tetap bisa dirender (tidak crash)
+    assert.equal(renderComponent(Card.statu, {}).type, "span")
   })
 })

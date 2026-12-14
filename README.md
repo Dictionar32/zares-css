@@ -133,6 +133,47 @@ const Card = tw.article({
 
 Tag prefix di-strip otomatis dari TypeScript inference — `Card.title` bukan `Card["h2:title"]`.
 
+#### Sub-component dengan `variants`
+
+Sub boleh berupa config penuh (`base`, `variants`, `defaultVariants`, `compoundVariants`). Props variant-nya ikut bertipe di `Card.status`:
+
+```tsx
+const ComplaintCard = tw.article({
+  base: "rounded-xl border bg-white p-5",
+  sub: {
+    "span:status": {
+      base: "inline-flex rounded-full px-3 py-1 text-xs font-medium",
+      variants: {
+        status: {
+          menunggu: "bg-amber-100 text-amber-700",
+          diproses: "bg-blue-100 text-blue-700",
+          selesai:  "bg-emerald-100 text-emerald-700",
+        },
+      },
+    },
+  },
+})
+
+<ComplaintCard.status status="selesai">Selesai</ComplaintCard.status>  // <span>, status="invalid" → type error
+```
+
+#### Aturan penentuan tag
+
+Tag ditentukan dari **key**, sama untuk value string maupun config. Menambah `variants` ke sub tidak mengganti elemen yang dirender. Urutannya:
+
+| Prioritas | Bentuk | Hasil |
+|---|---|---|
+| 1 | field `tag` eksplisit: `panel: { tag: "div", base: "..." }` | `<div>` |
+| 2 | prefix `"tag:name"`: `"a:link"` | `<a>`, diakses `Card.link` |
+| 3 | key polos berupa tag semantik: `header`, `h2`, `button`, … | tag itu sendiri |
+| 4 | selain itu: `badge`, `canvas`, … | `<span>` |
+
+Bentuk grup per tag juga boleh berisi config: `span: { status: { base, variants } }`.
+
+Catatan tipe untuk field `tag`: TypeScript melebarkan `tag: "a"` menjadi `string`, sehingga props sub dilonggarkan (props variant tetap diketatkan). Untuk props yang persis sesuai tag, pakai prefix `"a:link"` atau tulis `tag: "a" as const`.
+
+Mengakses sub yang tidak terdefinisi (mis. salah eja, atau memakai key mentah `Card["span:status"]`) tetap tidak crash, tetapi di mode development akan muncul peringatan di console yang mencantumkan sub yang terdaftar.
+
 ---
 
 ### 3.5. Dynamic Values — `${...}` (Mode 2)
