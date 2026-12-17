@@ -135,6 +135,74 @@ describe("createComponent() sub-component object config with variants", () => {
     assert.ok(el.props.className.includes("bg-amber-100"), el.props.className)
   })
 
+  it("accepts boolean/number defaultVariants without throwing (native binding wants strings)", () => {
+    if (!createComponent) return
+
+    const Alert = createComponent("div", {
+      base: "p-3",
+      variants: {
+        tone: { primary: "bg-indigo-600", ghost: "border-slate-200" },
+        full: { true: "w-full", false: "px-3" },
+        level: { 1: "text-sm", 2: "text-lg" },
+      },
+      defaultVariants: { tone: "primary", full: true, level: 2 },
+    })
+    const none = renderComponent(Alert, {})
+    assert.ok(none.props.className.includes("w-full"), none.props.className)
+    assert.ok(none.props.className.includes("text-lg"), none.props.className)
+    assert.ok(none.props.className.includes("bg-indigo-600"), none.props.className)
+
+    const off = renderComponent(Alert, { full: false, level: 1 })
+    assert.ok(off.props.className.includes("px-3"), off.props.className)
+    assert.ok(!off.props.className.includes("w-full"), off.props.className)
+    assert.ok(off.props.className.includes("text-sm"), off.props.className)
+  })
+
+  it("states are truthiness-based: string message turns a state on, empty string turns it off", () => {
+    if (!createComponent) return
+
+    const Card = createComponent("section", {
+      base: "rounded-xl",
+      states: { error: "ring-2 ring-red-100", loading: "opacity-60" },
+    })
+    const on = renderComponent(Card, { error: "Email tidak valid" })
+    assert.ok(on.props.className.includes("ring-red-100"), on.props.className)
+    assert.equal("error" in on.props, false, "prop state tidak boleh sampai ke DOM")
+
+    for (const off of ["", undefined, null, false, 0]) {
+      const el = renderComponent(Card, { error: off })
+      assert.ok(!el.props.className.includes("ring-red-100"), `nilai ${JSON.stringify(off)} harus mati: ${el.props.className}`)
+    }
+    // objek (mis. FieldError react-hook-form) selalu truthy → aktif, dan tidak bocor ke DOM
+    const obj = renderComponent(Card, { error: { type: "required", message: "Wajib diisi" } })
+    assert.ok(obj.props.className.includes("ring-red-100"), obj.props.className)
+    assert.equal("error" in obj.props, false, "prop state objek tidak boleh sampai ke DOM")
+
+    const both = renderComponent(Card, { error: "x", loading: true })
+    assert.ok(both.props.className.includes("ring-red-100") && both.props.className.includes("opacity-60"), both.props.className)
+  })
+
+  it("does not warn when React reads internal properties during createElement", async () => {
+    if (!createComponent) return
+    let React
+    try { React = (await import("react")).default } catch { return }
+
+    const Card = createComponent("article", {
+      base: "p-5",
+      sub: { "span:status": { base: "x", variants: { status: { a: "b" } } } },
+    })
+    const calls = []
+    const original = console.warn
+    console.warn = (...args) => calls.push(args.join(" "))
+    try {
+      // React dev: getComponentNameFromType(type) membaca type.tag dkk.
+      React.createElement(Card, null, React.createElement(Card.status, { status: "a" }, "x"))
+    } finally {
+      console.warn = original
+    }
+    assert.equal(calls.length, 0, "peringatan palsu dari properti internal React:\n" + calls.join("\n"))
+  })
+
   it("warns once in dev when accessing an undefined sub-component, still falls back", () => {
     if (!createComponent) return
 

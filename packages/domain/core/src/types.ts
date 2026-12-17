@@ -56,15 +56,40 @@ export type InferSizeProps<T extends ComponentConfig> =
   : Record<never, never>
 
 /**
- * Infer boolean props dari states config.
- * Setiap key di states → optional boolean prop di component.
+ * Objek non-array yang boleh dipakai sebagai nilai state, mis. `FieldError` dari
+ * react-hook-form (`error={errors.name}`). Array sengaja ditolak: `[]` itu truthy, sehingga
+ * `error={listKosong}` akan menyalakan state diam-diam. Pola `{ [Symbol.iterator]?: never }`
+ * menolak semua tipe iterable (array, Set, Map) tanpa menolak interface biasa; `Record<string, any>`
+ * mencegah object literal dengan properti bebas ditandai sebagai "excess property".
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- `Record<string, any>` (bukan `unknown`) agar interface seperti FieldError dan object literal yang berisi properti lain tetap diterima
+export type StateObject = object & { [Symbol.iterator]?: never } & Record<string, any>
+
+/**
+ * Nilai yang diterima prop state. State dihitung dari *truthiness*, sama dengan runtime
+ * (`props[key]`) dan hasil transform Rust (`if (props.key)`):
+ * - aktif: `true`, string tidak kosong (mis. pesan error), angka bukan 0, objek apa pun
+ * - tidak aktif: `false`, `""`, `0`, `null`, `undefined`
+ *
+ * Catatan: string `"false"` TIDAK kosong, dan objek `{}` selalu truthy; keduanya dianggap
+ * aktif. Pakai boolean bila kamu ingin kontrol penuh.
+ */
+export type StateValue = boolean | string | number | null | undefined | StateObject
+
+/**
+ * Infer props state dari states config.
+ * Setiap key di states → optional prop di component yang menerima boolean atau nilai truthy
+ * lain (lihat `StateValue`).
  *
  * @example
- * // states: { loading: "...", fullWidth: "..." }
- * // → { loading?: boolean, fullWidth?: boolean }
+ * // states: { loading: "...", error: "..." }
+ * // → { loading?: StateValue, error?: StateValue }
+ * <Button loading />                // boolean
+ * <Card error={errorMessage} />     // string | undefined — aktif bila ada pesan
+ * <Input error={errors.name} />     // FieldError | undefined (react-hook-form)
  */
 export type InferStatesProps<T extends ComponentConfig> = {
-  [K in keyof T["states"]as string extends K ? never : number extends K ? never : K]?: boolean
+  [K in keyof T["states"]as string extends K ? never : number extends K ? never : K]?: StateValue
 }
 
 /**

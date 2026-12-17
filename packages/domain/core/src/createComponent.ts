@@ -292,6 +292,14 @@ function resolveVariants(
     const v = props[k]
     if (v !== undefined && v !== null) cleanProps[k] = String(v)
   }
+  // `defaultVariants` boleh boolean/angka (types.ts) — binding native hanya menerima
+  // string, jadi samakan dengan perlakuan props di atas. Tanpa ini `{ full: true }`
+  // melempar "Failed to convert JavaScript value `Boolean true` into rust type `String`".
+  const cleanDefaults: Record<string, string> = {}
+  for (const k of Object.keys(defaults ?? {})) {
+    const v = defaults[k]
+    if (v !== undefined && v !== null) cleanDefaults[k] = String(v)
+  }
 
   // TAMBAHKAN: pure-TS fallback untuk browser
   const binding = getNativeBinding()
@@ -299,7 +307,7 @@ function resolveVariants(
     // Browser fallback: manual variant lookup
     const classes: string[] = []
     for (const key of Object.keys(variants)) {
-      const propValue = cleanProps[key] ?? String(defaults[key])
+      const propValue = cleanProps[key] ?? cleanDefaults[key]
       if (propValue !== undefined && variants[key]?.[propValue]) {
         classes.push(variants[key][propValue])
       }
@@ -307,7 +315,7 @@ function resolveVariants(
     return classes.join(" ").trim().replace(/\s+/g, " ")
   }
   // Server path — TIDAK DIUBAH: tetap call native
-  return binding.resolveSimpleVariants(null, variants as Record<string, Record<string, string>>, defaults as Record<string, string>, cleanProps).trim().replace(/\s+/g, " ")
+  return binding.resolveSimpleVariants(null, variants as Record<string, Record<string, string>>, cleanDefaults, cleanProps).trim().replace(/\s+/g, " ")
 }
 
 /**
@@ -628,6 +636,9 @@ const SKIP_PROXY_KEYS = new Set([
 const PROXY_PROBE_KEYS = new Set([
   "toJSON", "compare", "type", "nodeType", "tagName", "asymmetricMatch",
   "getDerivedStateFromProps", "getSnapshotBeforeUpdate", "inspect",
+  // React (dev) membaca ini dari `type` di setiap createElement —
+  // getComponentNameFromType() memeriksa `type.tag` untuk membedakan Fiber.
+  "tag", "name", "key", "ref", "props", "length",
 ])
 
 /** Peringatan dev (sekali per nama) saat sub-component yang tidak terdefinisi diakses. */

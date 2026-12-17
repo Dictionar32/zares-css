@@ -545,6 +545,38 @@ fn find_obj_section<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     extract_brace_inner(content, abs_after_brace)
 }
 
+static RE_CFG_COMMENT: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)/\*.*?\*/|//[^\n]*").unwrap());
+static RE_CFG_STRING: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?s)`[^`]*`|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"#).unwrap()
+});
+static RE_CFG_SCALAR: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r":\s*(?:true|false|null|-?\d+(?:\.\d+)?)\b").unwrap());
+static RE_CFG_IDENT: Lazy<Regex> = Lazy::new(|| Regex::new(r"[A-Za-z_$][\w$]*").unwrap());
+
+/// `true` jika isi config `tw.tag({ ... })` memuat nilai yang BUKAN literal: nama variabel
+/// (`base: fieldStyle`), pemanggilan/penggabungan (`base: a + " x"`), spread (`...shared`),
+/// atau properti shorthand (`{ base, states }`).
+///
+/// Transform ini membaca config sebagai teks dan hanya memahami string literal. Nilai
+/// non-literal tidak bisa dievaluasi di sini, jadi bagian itu terbuang diam-diam
+/// (`base: fieldStyle` menghasilkan `_cls = [""]`). Komponen seperti itu harus dilewati
+/// dan diserahkan ke runtime JS, yang mengevaluasi variabelnya.
+///
+/// String literal, komentar, serta nilai boolean/angka/null dibuang lebih dulu; sisa
+/// identifier yang tidak diikuti `:` (bukan key) berarti ada nilai non-literal.
+fn config_has_non_literal_values(config: &str) -> bool {
+    let no_comments = RE_CFG_COMMENT.replace_all(config, " ");
+    let no_strings = RE_CFG_STRING.replace_all(&no_comments, "\"\"");
+    let cleaned = RE_CFG_SCALAR.replace_all(&no_strings, ":");
+    for m in RE_CFG_IDENT.find_iter(&cleaned) {
+        let next = cleaned[m.end()..].trim_start().chars().next();
+        if next != Some(':') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Hapus seluruh blok `key: { ... }` dari sebuah object literal dan kembalikan sisanya.
 ///
 /// Dipakai untuk membaca field tingkat-atas komponen induk (`base`, `variants`,
@@ -810,6 +842,53 @@ fn parse_compound_variants(content: &str) -> Vec<CompoundRule> {
     rules
 }
 
+/// Parse `defaultVariants: { tone: "primary", full: true, level: 2 }`. Semua nilai menjadi
+/// string, sama dengan `String(v)` di runtime JS (`resolveVariants`).
+///
+/// `parse_flat_string_map` hanya mengenali nilai bertanda kutip, jadi default boolean/angka
+/// (yang diizinkan tipe `defaultVariants`) terbuang diam-diam di jalur statis.
+fn parse_default_variants(content: &str) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for cap in RE_COMPOUND_COND.captures_iter(content) {
+        let value = if let Some(m) = cap.get(2).or(cap.get(3)).or(cap.get(4)) {
+            m.as_str().to_string()
+        } else if let Some(m) = cap.get(5) {
+            m.as_str().to_string()
+        } else {
+            cap[6].to_string()
+        };
+        map.insert(cap[1].to_string(), value);
+    }
+    map
+}
+
+/// Sisi kiri perbandingan sebuah variant: `props.x`, `(props.x ?? "d")`, atau
+/// `String(props.x ?? "d")`.
+///
+/// Runtime JS men-string-kan props (`String(v)`) sebelum mencocokkan key variant, jadi
+/// variant ber-key boolean/angka (`{ true: ..., false: ... }`, `{ 1: ..., 2: ... }`) harus
+/// dibandingkan lewat `String()`; kalau tidak `full` bernilai `true` (boolean) tidak pernah
+/// cocok dengan key "true". Variant ber-key teks biasa tetap `props.x === "v"`, yang
+/// ekuivalen dengan runtime.
+fn variant_lhs(name: &str, default: Option<&String>, values: &HashMap<String, String>) -> String {
+    let core = match default {
+        Some(d) => format!("props.{} ?? {}", name, serde_json_string(d)),
+        None => format!("props.{}", name),
+    };
+    let stringify = values.keys().any(|k| {
+        k == "true"
+            || k == "false"
+            || (!k.is_empty() && k.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-'))
+    });
+    if stringify {
+        format!("String({})", core)
+    } else if default.is_some() {
+        format!("({})", core)
+    } else {
+        core
+    }
+}
+
 /// Baris JS untuk `compoundVariants`: `if (props.a === "x" && ...) <var>.push("...");`.
 fn compound_push_lines(rules: &[CompoundRule], indent: &str, var: &str) -> Vec<String> {
     rules
@@ -919,7 +998,7 @@ fn parse_sub_map(content: &str) -> HashMap<String, SubEntry> {
                         .map(parse_nested_string_map)
                         .unwrap_or_default();
                     let default_variants = find_obj_section(inner, "defaultVariants")
-                        .map(parse_flat_string_map)
+                        .map(parse_default_variants)
                         .unwrap_or_default();
                     let needs_runtime = RE_SUB_RUNTIME_FEATURE.is_match(inner);
                     let extra_classes = if needs_runtime {
@@ -991,12 +1070,9 @@ fn render_object_config_component(
         variant_keys.push(variant_name.to_string());
         let mut sorted_values: Vec<_> = variant_values.iter().collect();
         sorted_values.sort_by_key(|(k, _)| k.as_str());
-        // Use nullish coalescing if this variant has a default
-        let prop_expr = if let Some(default_val) = default_variants.get(*variant_name) {
-            format!("(props.{} ?? {})", variant_name, serde_json_string(default_val))
-        } else {
-            format!("props.{}", variant_name)
-        };
+        // Use nullish coalescing if this variant has a default; boolean/angka-keyed
+        // variants dibandingkan lewat String() seperti runtime.
+        let prop_expr = variant_lhs(variant_name, default_variants.get(*variant_name), variant_values);
         for (value, classes) in sorted_values {
             body.push(format!(
                 "  if ({} === {}) _cls.push({});",
@@ -1109,11 +1185,8 @@ fn render_object_config_component(
         sorted_sub_variants.sort_by_key(|(k, _)| k.as_str());
         for (variant_name, variant_values) in &sorted_sub_variants {
             sub_variant_keys.push(variant_name.to_string());
-            let prop_expr = if let Some(default_val) = entry.default_variants.get(*variant_name) {
-                format!("(props.{} ?? {})", variant_name, serde_json_string(default_val))
-            } else {
-                format!("props.{}", variant_name)
-            };
+            let prop_expr =
+                variant_lhs(variant_name, entry.default_variants.get(*variant_name), variant_values);
             let mut sorted_values: Vec<_> = variant_values.iter().collect();
             sorted_values.sort_by_key(|(k, _)| k.as_str());
             for (value, classes) in sorted_values {
@@ -1682,7 +1755,7 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
             }
 
             let default_variants = find_obj_section(&top_content, "defaultVariants")
-                .map(parse_flat_string_map)
+                .map(parse_default_variants)
                 .unwrap_or_default();
 
             let mut sizes = find_obj_section(&top_content, "sizes")
@@ -1821,7 +1894,27 @@ pub fn transform_source(source: String, opts: Option<HashMap<String, String>>) -
             // dikembalikan bila file punya rewrite lain (`changed == true`), sesuai
             // early-return di bawah.
             let sub_needs_runtime = sub.values().any(|e| e.needs_runtime);
-            if is_chained || sub_needs_runtime {
+
+            // Pengaman ketiga: nilai yang tidak bisa dibaca sebagai literal.
+            //  - non-literal (`base: fieldStyle`, `a + b`, spread, shorthand): bagian itu
+            //    terbuang diam-diam jika di-rewrite, mis. `_cls = [""]`.
+            //  - `${...}` yang tersisa setelah resolusi dynamic (mis. `${fieldStyle} bg-x`):
+            //    akan masuk ke class sebagai teks mentah.
+            // Dalam kedua kasus runtime JS yang mengevaluasi ekspresinya.
+            let unresolved = |c: &str| c.contains("${");
+            let unresolved_dynamic = unresolved(&base_classes)
+                || variants.values().any(|m| m.values().any(|c| unresolved(c)))
+                || sizes.values().any(|c| unresolved(c))
+                || states.values().any(|c| unresolved(c))
+                || compound.iter().any(|r| unresolved(&r.class))
+                || sub.values().any(|e| {
+                    unresolved(&e.base)
+                        || e.variants.values().any(|m| m.values().any(|c| unresolved(c)))
+                        || e.compound.iter().any(|r| unresolved(&r.class))
+                });
+            let has_non_literal = config_has_non_literal_values(&obj_content);
+
+            if is_chained || sub_needs_runtime || has_non_literal || unresolved_dynamic {
                 search_from = paren_end + 1;
                 continue;
             }
@@ -2294,5 +2387,138 @@ const Card = tw.article({
         assert!(result.code.contains("_Tw_Card"), "jalur statis harus tetap jalan:\n{}", result.code);
         // Emit sub tanpa variants tidak berubah bentuknya.
         assert!(result.code.contains("var _sp = Object.assign({}, props); delete _sp.className;"), "{}", result.code);
+    }
+
+    #[test]
+    fn parse_default_variants_keeps_boolean_and_number_literals() {
+        let d = parse_default_variants(r#" tone: "primary", full: true, off: false, level: 2, mix: 'x', t: `y` "#);
+        assert_eq!(d["tone"], "primary");
+        assert_eq!(d["full"], "true");
+        assert_eq!(d["off"], "false");
+        assert_eq!(d["level"], "2");
+        assert_eq!(d["mix"], "x");
+        assert_eq!(d["t"], "y");
+    }
+
+    #[test]
+    fn boolean_and_numeric_variant_keys_compare_through_string() {
+        let src = r#"
+export const Alert = tw.div({
+    base: `p-3`,
+    variants: {
+        tone: { primary: `bg-indigo-600`, ghost: `border-slate-200` },
+        full: { true: `w-full`, false: `px-3` },
+        level: { 1: `text-sm`, 2: `text-lg` },
+    },
+    defaultVariants: { tone: "primary", full: true, level: 2 },
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        // boolean/angka: default ikut terbaca dan dibandingkan via String()
+        assert!(result.code.contains(r#"if (String(props.full ?? "true") === "true") _cls.push("w-full");"#), "{}", result.code);
+        assert!(result.code.contains(r#"if (String(props.full ?? "true") === "false") _cls.push("px-3");"#), "{}", result.code);
+        assert!(result.code.contains(r#"if (String(props.level ?? "2") === "2") _cls.push("text-lg");"#), "{}", result.code);
+        // variant ber-key teks tidak berubah bentuk
+        assert!(result.code.contains(r#"if ((props.tone ?? "primary") === "primary")"#), "{}", result.code);
+    }
+
+    #[test]
+    fn sub_boolean_variant_defaults_and_comparison_match_runtime() {
+        let src = r#"
+export const Card = tw.article({
+  base: `p-5`,
+  sub: {
+    "span:badge": {
+      base: `rounded`,
+      variants: { active: { true: `bg-green-100`, false: `bg-slate-100` } },
+      defaultVariants: { active: true },
+    },
+  },
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        let (_, sub_part) = result.code.split_once("_c.badge").expect(&result.code);
+        assert!(sub_part.contains(r#"if (String(props.active ?? "true") === "true") _sc.push("bg-green-100");"#), "{}", result.code);
+        assert!(sub_part.contains(r#"if (String(props.active ?? "true") === "false") _sc.push("bg-slate-100");"#), "{}", result.code);
+    }
+
+    #[test]
+    fn config_has_non_literal_values_detects_variables_and_ignores_literals() {
+        // semua literal → bukan non-literal
+        assert!(!config_has_non_literal_values(
+            r#"base: `a b`, variants: { tone: { primary: "x", 'ghost': `y` }, full: { true: `w`, false: `p` } },
+               defaultVariants: { tone: "primary", full: true, level: 2 },
+               compoundVariants: [{ tone: "a", class: `c` }], sub: { "h2:title": `t`, box: { tag: "div", base: `b` } }"#
+        ));
+        // komentar tidak dihitung
+        assert!(!config_has_non_literal_values("base: `a`, // pakai fieldStyle nanti\n /* variabel */ states: { e: `b` }"));
+        // `${}` di dalam template literal adalah bagian string (ditangani dynamic), bukan non-literal
+        assert!(!config_has_non_literal_values("base: `bg-[${bg}] p-2`"));
+        // nama variabel, penggabungan, spread, shorthand → non-literal
+        assert!(config_has_non_literal_values("base: fieldStyle, states: { e: `x` }"));
+        assert!(config_has_non_literal_values(r#"base: fieldStyle + " min-h-24""#));
+        assert!(config_has_non_literal_values("base: `a`, ...shared"));
+        assert!(config_has_non_literal_values("base, states: { e: `x` }"));
+        assert!(config_has_non_literal_values("base: `a`, variants: { tone: { primary: primaryCls } }"));
+        assert!(config_has_non_literal_values("base: cx(`a`, `b`)"));
+    }
+
+    #[test]
+    fn non_literal_config_values_are_not_statically_rewritten() {
+        // Sebelumnya: A/B/C menghasilkan `_cls = [""]` atau class berisi teks "${fieldStyle}".
+        let src = r#"
+const fieldStyle = `w-full rounded-lg border border-slate-200 text-sm`;
+export const A = tw.input({ base: fieldStyle, states: { error: `border-red-400 bg-red-50` } });
+export const B = tw.select({ base: `${fieldStyle} bg-white`, states: { error: `border-red-400` } });
+export const C = tw.textarea({ base: fieldStyle + " min-h-24", states: { error: `border-red-400` } });
+export const E = tw.input({ base: `w-full rounded-lg`, states: { error: `border-red-400 bg-red-50` } });
+"#;
+        let result = transform_source(src.to_string(), None);
+        // A, B, C dilewati → tetap `tw.x(` di source agar runtime JS yang mengevaluasi.
+        assert!(result.code.contains("tw.input({ base: fieldStyle"), "{}", result.code);
+        assert!(result.code.contains("tw.select("), "{}", result.code);
+        assert!(result.code.contains("tw.textarea("), "{}", result.code);
+        assert!(!result.code.contains("_Tw_A("), "{}", result.code);
+        assert!(!result.code.contains("_Tw_B("), "{}", result.code);
+        assert!(!result.code.contains("_Tw_C("), "{}", result.code);
+        // Tidak boleh ada class berisi teks "${...}" atau class kosong dari komponen yang dilewati.
+        assert!(!result.code.contains("_cls = [\"${"), "{}", result.code);
+        assert!(!result.code.contains("_cls = [\"\"]"), "{}", result.code);
+        // E (literal murni) tetap dikompilasi statis.
+        assert!(result.code.contains("_Tw_E"), "{}", result.code);
+    }
+
+    #[test]
+    fn supported_dynamic_arbitrary_values_are_still_compiled() {
+        // `bg-[${bg}]` adalah fitur dynamic yang didukung → tidak boleh ikut dilewati.
+        let src = r#"
+const Button = tw.button({
+  base: `px-4 py-2 bg-[${bg}] text-[${textColor}]`,
+  variants: { size: { sm: `text-sm`, lg: `text-lg` } },
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        assert!(result.code.contains("_Tw_Button"), "{}", result.code);
+        assert!(!result.code.contains("${"), "{}", result.code);
+    }
+
+    #[test]
+    fn states_are_truthiness_based_and_removed_from_dom_props() {
+        // Kontrak yang dipakai tipe `StateValue` (types.ts): state aktif bila `props.x` truthy,
+        // jadi string pesan, objek (FieldError), dan boolean semuanya valid, dan prop state
+        // tidak boleh diteruskan ke elemen DOM.
+        let src = r#"
+export const Card = tw.section({
+  base: `rounded-xl border`,
+  states: { error: `ring-2 ring-red-100`, loading: `opacity-60` },
+});
+"#;
+        let result = transform_source(src.to_string(), None);
+        assert!(result.code.contains(r#"if (props.error) _cls.push("ring-2 ring-red-100");"#), "{}", result.code);
+        assert!(result.code.contains(r#"if (props.loading) _cls.push("opacity-60");"#), "{}", result.code);
+        assert!(result.code.contains("delete _p.error;"), "{}", result.code);
+        assert!(result.code.contains("delete _p.loading;"), "{}", result.code);
+        // tidak ada perbandingan ketat terhadap `true` yang menolak string/objek
+        assert!(!result.code.contains("props.error === true"), "{}", result.code);
     }
 }

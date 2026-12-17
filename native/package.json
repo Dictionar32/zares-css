@@ -1,6 +1,6 @@
 {
   "name": "@tailwind-styled/native",
-  "version": "0.4.0",
+  "version": "5.0.0",
   "description": "Native Rust engine for tailwind-styled-v4",
   "main": "index.js",
   "scripts": {
@@ -9,12 +9,7 @@
     "artifacts": "napi artifacts --build-dir . --output-dir .",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
-  "keywords": [
-    "Rust",
-    "Tailwind CSS",
-    "compiler",
-    "transformer"
-  ],
+  "keywords": ["Rust", "Tailwind CSS", "compiler", "transformer"],
   "author": "Dictionar32",
   "license": "MIT",
   "type": "commonjs",

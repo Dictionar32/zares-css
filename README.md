@@ -299,6 +299,15 @@ const Button = tw.button({
 <Button loading fullWidth>Loading full width</Button>
 ```
 
+Nilai state dihitung dari *truthiness*: `true`, string tidak kosong, angka bukan 0, dan objek apa pun mengaktifkan state; `false`, `""`, `0`, `null`, dan `undefined` mematikannya. Jadi pesan error atau error dari react-hook-form bisa langsung dipakai:
+
+```tsx
+<Card  error={errorMessage} />   // string | undefined — aktif bila ada pesan
+<Input error={errors.name} />    // FieldError | undefined — aktif bila ada error
+```
+
+Hati-hati: string `"false"` dan objek `{}` tidak kosong sehingga dianggap aktif; pakai boolean untuk kontrol penuh. Array, `Set`, dan `Map` ditolak oleh TypeScript, karena `[]` juga truthy dan akan menyalakan state tanpa disadari.
+
 Maksimal 16 states per komponen (2¹⁶ kombinasi pre-generated di build time).
 
 ---
